@@ -4,6 +4,7 @@ import com.cryptomorin.xseries.XAttribute;
 import com.cryptomorin.xseries.XEnchantment;
 import com.cryptomorin.xseries.XMaterial;
 import com.cryptomorin.xseries.XPotion;
+import com.cryptomorin.xseries.particles.XParticle;
 import com.destroystokyo.paper.event.player.PlayerElytraBoostEvent;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -50,12 +51,15 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.World;
 import org.bukkit.entity.Evoker;
+import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Creeper;
 import org.bukkit.entity.ComplexEntityPart;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.EnderCrystal;
 import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.ElderGuardian;
+import org.bukkit.entity.Ghast;
+import org.bukkit.entity.Fireball;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
@@ -79,6 +83,7 @@ import org.bukkit.event.entity.EntityToggleGlideEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.ExplosionPrimeEvent;
+import org.bukkit.event.entity.ProjectileLaunchEvent;
 import org.bukkit.event.inventory.CraftItemEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
@@ -139,6 +144,9 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     private NamespacedKey empoweredWardenKey;
     private NamespacedKey creeperCaptainKey;
     private NamespacedKey creeperRightHandKey;
+    private NamespacedKey lucifersBelovedKey;
+    private NamespacedKey belovedFireballKey;
+    private final Map<UUID, BossBar> belovedBars = new HashMap<>();
     private boolean applyingRightHandExplosionDamage;
     private final Map<UUID, BossBar> creeperCaptainBars = new HashMap<>();
     private final Map<UUID, Integer> creeperCaptainTimers = new HashMap<>();
@@ -184,6 +192,8 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     private NamespacedKey compactedStealerShardKey;
     private NamespacedKey soulStealerKey;
     private NamespacedKey soulStealerRecipeKey;
+    private NamespacedKey soulSummonerKey;
+    private NamespacedKey soulSummonerRecipeKey;
     private NamespacedKey soulStealerPenaltyModifierKey;
     private NamespacedKey soulStealerBonusModifierKey;
     private NamespacedKey totemTauntingBookKey;
@@ -207,6 +217,35 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     private final List<String> customItemNames = new ArrayList<>();
     private final Map<EnderDragon, Pursuit> marketPursuits = new HashMap<>();
     private final Set<UUID> marketPursuitKills = new HashSet<>();
+    private final Map<UUID, RevivalSelection> revivalSelections = new ConcurrentHashMap<>();
+
+    private static final class RevivalSelection {
+        private final Location location;
+        private UUID target;
+        private boolean searching;
+
+        private RevivalSelection(Location location) {
+            this.location = location;
+        }
+    }
+
+    private static final class RevivalMenu implements InventoryHolder {
+        private Inventory inventory;
+        private final List<UUID> players;
+        private final int page;
+        private final String filter;
+
+        private RevivalMenu(List<UUID> players, int page, String filter) {
+            this.players = players;
+            this.page = page;
+            this.filter = filter;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
 
     private static final class Pursuit {
         private UUID target;
@@ -237,6 +276,8 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         empoweredWardenKey = new NamespacedKey(this, "empowered_warden");
         creeperCaptainKey = new NamespacedKey(this, "creeper_captain");
         creeperRightHandKey = new NamespacedKey(this, "creeper_right_hand");
+        lucifersBelovedKey = new NamespacedKey(this, "lucifers_beloved");
+        belovedFireballKey = new NamespacedKey(this, "beloved_fireball");
         empoweredStrengthPotionKey = new NamespacedKey(this, "empowered_strength_potion");
         empoweredSpeedPotionKey = new NamespacedKey(this, "empowered_speed_potion");
         empoweredInstantHealthPotionKey = new NamespacedKey(this, "empowered_instant_health_potion");
@@ -279,6 +320,8 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         compactedStealerShardKey = new NamespacedKey(this, "compacted_stealer_shard");
         soulStealerKey = new NamespacedKey(this, "soul_stealer");
         soulStealerRecipeKey = new NamespacedKey(this, "soul_stealer_recipe");
+        soulSummonerKey = new NamespacedKey(this, "soul_summoner");
+        soulSummonerRecipeKey = new NamespacedKey(this, "soul_summoner_recipe");
         soulStealerPenaltyModifierKey = new NamespacedKey(this, "soul_stealer_penalty");
         soulStealerBonusModifierKey = new NamespacedKey(this, "soul_stealer_bonus");
         totemTauntingBookKey = new NamespacedKey(this, "totem_taunting_book");
@@ -339,6 +382,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         registerHeartRemoverRecipe();
         registerSoulTableRecipe();
         registerSoulStealerRecipe();
+        registerSoulSummonerRecipe();
         Bukkit.getPluginManager().registerEvents(this, this);
         getCommand("heartunban").setExecutor(this);
         getCommand("sethearts").setExecutor(this);
@@ -348,10 +392,14 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         getCommand("market").setExecutor(this);
         getCommand("creepercaptain").setExecutor(this);
         getCommand("creeperrighthand").setExecutor(this);
+        getCommand("empoweredwither").setExecutor(this);
+        getCommand("witherguardian").setExecutor(this);
         Bukkit.getScheduler().runTaskTimer(this, this::tickCreeperCaptains, 20L, 20L);
+        Bukkit.getScheduler().runTaskTimer(this, this::tickLucifersBeloved, 1L, 10L);
         Bukkit.getScheduler().runTaskTimer(this, this::spawnNightCreeperCaptain, 1200L, 1200L);
         Bukkit.getScheduler().runTaskTimer(this, this::simulateMarketTrades, 20L, 20L);
         Bukkit.getScheduler().runTaskTimer(this, this::tickMarketPursuits, 1L, 1L);
+        Bukkit.getScheduler().runTaskTimer(this, this::tickRevivalRituals, 20L, 20L);
         Bukkit.getScheduler().runTaskTimer(this,
                 () -> Bukkit.getOnlinePlayers().forEach(player -> {
                     refreshWardenLeggingsEffects(player);
@@ -391,6 +439,8 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         marketPursuits.clear();
         creeperCaptainBars.values().forEach(BossBar::removeAll);
         creeperCaptainBars.clear();
+        belovedBars.values().forEach(BossBar::removeAll);
+        belovedBars.clear();
         creeperCaptainTimers.clear();
         for (Player player : Bukkit.getOnlinePlayers()) {
             removeSoulStealerModifier(player, soulStealerPenaltyModifierKey);
@@ -439,6 +489,13 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     @EventHandler
     public void onMarketPurchaseChat(AsyncPlayerChatEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        RevivalSelection selection = revivalSelections.get(playerId);
+        if (selection != null && (selection.searching || selection.target != null)) {
+            event.setCancelled(true);
+            String message = event.getMessage().trim();
+            Bukkit.getScheduler().runTask(this, () -> handleRevivalChat(playerId, selection, message));
+            return;
+        }
         Integer confirmations = pendingLifeSacrifices.get(playerId);
         if (confirmations != null) {
             event.setCancelled(true);
@@ -518,6 +575,9 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     @EventHandler
     public void onMarketEditChat(AsyncPlayerChatEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        if (revivalSelections.containsKey(playerId)) {
+            return;
+        }
         PendingMarketEdit pending = pendingMarketEdits.get(playerId);
         String message = event.getMessage();
         boolean cancel = message.trim().equalsIgnoreCase("cancel confirm");
@@ -734,8 +794,10 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
 
         if (hearts >= MAX_HEARTS) {
             playerData.set(playerPath(playerId) + ".death-banned", true);
+            playerData.set(playerPath(playerId) + ".ever-death-banned", true);
             savePlayerData();
             Bukkit.getBanList(BanList.Type.NAME).addBan(player.getName(), BAN_REASON, null, getName());
+            announceDeathBan(player);
             player.kickPlayer(BAN_REASON);
             return;
         }
@@ -1458,6 +1520,47 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         }
     }
 
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onSoulSummonerPlace(BlockPlaceEvent event) {
+        if (!isSoulSummoner(event.getItemInHand())) {
+            return;
+        }
+        event.setCancelled(true);
+        Player player = event.getPlayer();
+        if (findInventoryItem(player, true) < 0) {
+            player.sendMessage(ChatColor.RED + "You need The Ender Dragon's Netherite Chestplate to use this.");
+            return;
+        }
+        RevivalSelection selection = new RevivalSelection(event.getBlockPlaced().getLocation());
+        revivalSelections.put(player.getUniqueId(), selection);
+        pendingLifeSacrifices.remove(player.getUniqueId());
+        pendingMarketPurchases.remove(player.getUniqueId());
+        pendingMarketEdits.remove(player.getUniqueId());
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (player.isOnline() && revivalSelections.get(player.getUniqueId()) == selection) {
+                openRevivalMenu(player, "", 0);
+            }
+        });
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onRevivalBeaconBreak(BlockBreakEvent event) {
+        ConfigurationSection rituals = playerData.getConfigurationSection("revival-rituals");
+        if (rituals == null) return;
+        for (String id : rituals.getKeys(false)) {
+            String path = "revival-rituals." + id;
+            Block block = event.getBlock();
+            if (block.getWorld().getName().equals(playerData.getString(path + ".world"))
+                    && block.getX() == playerData.getInt(path + ".x")
+                    && block.getY() == playerData.getInt(path + ".y")
+                    && block.getZ() == playerData.getInt(path + ".z")) {
+                event.setDropItems(false);
+                cancelRevivalRitual(path);
+                return;
+            }
+        }
+    }
+
     @EventHandler
     public void onSoulTableBreak(BlockBreakEvent event) {
         List<String> soulTables = playerData.getStringList("soul-tables");
@@ -1909,6 +2012,36 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
 
     @EventHandler
     public void onInventoryClick(InventoryClickEvent event) {
+        if (event.getView().getTopInventory().getHolder() instanceof RevivalMenu menu) {
+            event.setCancelled(true);
+            if (!(event.getWhoClicked() instanceof Player player)) return;
+            int slot = event.getRawSlot();
+            if (slot >= 0 && slot < 45) {
+                int index = menu.page * 45 + slot;
+                if (index < menu.players.size()) {
+                    RevivalSelection selection = revivalSelections.get(player.getUniqueId());
+                    if (selection == null) return;
+                    selection.target = menu.players.get(index);
+                    selection.searching = false;
+                    player.closeInventory();
+                    player.sendMessage(ChatColor.YELLOW + "Are you sure you want to revive this person? This will sacrifice your Ender Dragon's Netherite Chestplate and 5 of your lives");
+                    player.sendMessage(ChatColor.GRAY + "Type confirm or cancel in chat.");
+                }
+            } else if (slot == 45 && menu.page > 0) {
+                openRevivalMenu(player, menu.filter, menu.page - 1);
+            } else if (slot == 53 && (menu.page + 1) * 45 < menu.players.size()) {
+                openRevivalMenu(player, menu.filter, menu.page + 1);
+            } else if (slot == 49) {
+                RevivalSelection selection = revivalSelections.get(player.getUniqueId());
+                if (selection != null) {
+                    selection.searching = true;
+                    selection.target = null;
+                    player.closeInventory();
+                    player.sendMessage(ChatColor.YELLOW + "Enter a player name to search, or type cancel.");
+                }
+            }
+            return;
+        }
         if (event.getView().getTopInventory().getHolder() instanceof MarketMenuHolder holder) {
             if (holder.view == MarketView.DUPING_MARKET) {
                 if (event.getRawSlot() >= event.getView().getTopInventory().getSize()) {
@@ -2059,15 +2192,31 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
 
     @EventHandler
     public void onInventoryDrag(InventoryDragEvent event) {
+        if (event.getView().getTopInventory().getHolder() instanceof RevivalMenu) {
+            if (event.getRawSlots().stream().anyMatch(slot -> slot < event.getView().getTopInventory().getSize())) {
+                event.setCancelled(true);
+            }
+            return;
+        }
         if (event.getView().getTopInventory().getHolder() instanceof MarketMenuHolder) {
             if (event.getRawSlots().stream().anyMatch(slot -> slot < event.getView().getTopInventory().getSize())) {
                 event.setCancelled(true);
             }
             return;
         }
-        if (event.getView().getTopInventory().getHolder() instanceof SoulTableHolder) {
-            if (event.getRawSlots().stream().anyMatch(slot -> slot < event.getView().getTopInventory().getSize())) {
+        if (event.getView().getTopInventory().getHolder() instanceof SoulTableHolder holder) {
+            int topSize = event.getView().getTopInventory().getSize();
+            if (event.getRawSlots().stream().anyMatch(slot -> slot < topSize && holder.gridSlot(slot) < 0)) {
                 event.setCancelled(true);
+            } else if (event.getRawSlots().stream().anyMatch(slot -> slot < topSize)) {
+                Bukkit.getScheduler().runTask(this, () -> {
+                    if (event.isCancelled() || holder.transitioning
+                            || event.getWhoClicked().getOpenInventory().getTopInventory() != holder.inventory) {
+                        return;
+                    }
+                    syncSoulTablePage(holder);
+                    renderSoulTable(holder);
+                });
             }
             return;
         }
@@ -2112,6 +2261,22 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
             event.getInventory().setResult(isHeartRemoverRecipeInput(event.getInventory().getMatrix())
                     ? createHeartRemover()
                     : null);
+        }
+    }
+
+    @EventHandler
+    public void onPrepareSoulSummoner(PrepareItemCraftEvent event) {
+        if (event.getRecipe() instanceof Keyed keyed && soulSummonerRecipeKey.equals(keyed.getKey())) {
+            event.getInventory().setResult(isSoulSummonerRecipeInput(event.getInventory().getMatrix())
+                    ? createSoulSummoner() : null);
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onCraftSoulSummoner(CraftItemEvent event) {
+        if (event.getRecipe() instanceof Keyed keyed && soulSummonerRecipeKey.equals(keyed.getKey())
+                && !isSoulSummonerRecipeInput(event.getInventory().getMatrix())) {
+            event.setCancelled(true);
         }
     }
 
@@ -2261,6 +2426,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        revivalSelections.remove(playerId);
         pendingLifeSacrifices.remove(playerId);
         pendingMarketPurchases.remove(playerId);
         pendingMarketEdits.remove(playerId);
@@ -2386,6 +2552,25 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
                     sender.sendMessage(ChatColor.RED + "A Creeper's Right Hand Man is already within 500 blocks.");
                 } else {
                     spawnCreeperBoss(player.getLocation(), true);
+                }
+            }
+            case "empoweredwither" -> {
+                if (!(sender instanceof Player player)) {
+                    sender.sendMessage("Only players can summon the Empowered Wither.");
+                } else if (args.length != 0) {
+                    sender.sendMessage(ChatColor.RED + "Usage: /empoweredwither");
+                } else if (player.getWorld().spawnEntity(player.getLocation(), EntityType.WITHER) instanceof Wither wither) {
+                    empowerWither(wither);
+                    awardAdvancement(player, summoningLuciferAdvancementKey);
+                }
+            }
+            case "witherguardian" -> {
+                if (!(sender instanceof Player player)) {
+                    sender.sendMessage("Only players can summon the Wither's Guardian.");
+                } else if (args.length != 0) {
+                    sender.sendMessage(ChatColor.RED + "Usage: /witherguardian");
+                } else if (player.getWorld().spawnEntity(player.getLocation(), EntityType.WARDEN) instanceof Warden warden) {
+                    warden.getPersistentDataContainer().set(empoweredWardenKey, PersistentDataType.BYTE, (byte) 1);
                 }
             }
             default -> {
@@ -2954,6 +3139,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
             processed++;
             int roll = ThreadLocalRandom.current().nextInt(100);
             if (roll >= 90) {
+                spawnLucifersBeloved(player);
                 continue;
             }
             awardAdvancement(player, new NamespacedKey(this, roll < 30 ? "no_gain_no_loss"
@@ -2968,6 +3154,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         playerData.set(playerPath(id) + ".hearts", hearts);
         if (banned) {
             playerData.set(playerPath(id) + ".death-banned", true);
+            playerData.set(playerPath(id) + ".ever-death-banned", true);
         }
         savePlayerData();
         for (int i = 0; i < removers; i++) {
@@ -2978,10 +3165,102 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
                 + removers + " Heart Remover(s)." );
         if (banned) {
             Bukkit.getBanList(BanList.Type.NAME).addBan(player.getName(), BAN_REASON, null, getName());
+            announceDeathBan(player);
             player.kickPlayer(BAN_REASON);
             return;
         }
         applyMaxHealth(player, false);
+    }
+
+    private void announceDeathBan(Player player) {
+        Bukkit.broadcastMessage(ChatColor.RED + player.getName() + " HAS BEEN DEATHBANNED!");
+        com.cryptomorin.xseries.XSound.matchXSound("ENTITY_WITHER_SPAWN")
+                .ifPresent(sound -> Bukkit.getOnlinePlayers().forEach(sound::play));
+    }
+
+    private void spawnLucifersBeloved(Player player) {
+        Location location = player.getLocation().clone().add(0, 18, 0);
+        location.setY(Math.min(location.getY(), player.getWorld().getMaxHeight() - 8));
+        player.getWorld().spawn(location, Ghast.class, entity -> {
+            entity.getPersistentDataContainer().set(lucifersBelovedKey, PersistentDataType.STRING,
+                    player.getUniqueId().toString());
+            entity.setCustomName(ChatColor.AQUA + "Lucifer's Beloved");
+            entity.setCustomNameVisible(true);
+            entity.setRemoveWhenFarAway(false);
+            AttributeInstance health = entity.getAttribute(maxHealthAttribute);
+            if (health != null) {
+                health.setBaseValue(200.0);
+                entity.setHealth(200.0);
+            }
+            XAttribute.of("scale").ifPresent(attribute -> {
+                AttributeInstance scale = entity.getAttribute(attribute.get());
+                if (scale != null) scale.setBaseValue(3.0);
+            });
+            XAttribute.of("flying_speed").ifPresent(attribute -> {
+                AttributeInstance speed = entity.getAttribute(attribute.get());
+                if (speed != null) speed.setBaseValue(speed.getBaseValue() * 2.0);
+            });
+            XPotion.matchXPotion("SPEED")
+                    .map(effect -> effect.buildPotionEffect(Integer.MAX_VALUE, 4))
+                    .ifPresent(entity::addPotionEffect);
+            entity.setTarget(player);
+        });
+    }
+
+    private void tickLucifersBeloved() {
+        Set<UUID> found = new HashSet<>();
+        for (World world : Bukkit.getWorlds()) {
+            for (Ghast ghast : world.getEntitiesByClass(Ghast.class)) {
+                String targetId = ghast.getPersistentDataContainer().get(lucifersBelovedKey, PersistentDataType.STRING);
+                if (targetId == null || ghast.isDead()) continue;
+                UUID id = ghast.getUniqueId();
+                found.add(id);
+                BossBar bar = belovedBars.computeIfAbsent(id,
+                        ignored -> Bukkit.createBossBar("Lucifer's Beloved", BarColor.BLUE, BarStyle.SOLID));
+                bar.setProgress(Math.max(0.0, Math.min(1.0, ghast.getHealth() / 200.0)));
+                for (Player viewer : new ArrayList<>(bar.getPlayers())) {
+                    if (!viewer.getWorld().equals(world) || viewer.isDead()
+                            || viewer.getLocation().distanceSquared(ghast.getLocation()) > 10000.0) bar.removePlayer(viewer);
+                }
+                for (Player viewer : world.getPlayers()) {
+                    if (!viewer.isDead() && viewer.getLocation().distanceSquared(ghast.getLocation()) <= 10000.0) bar.addPlayer(viewer);
+                }
+                Player target = Bukkit.getPlayer(UUID.fromString(targetId));
+                if (target == null || target.isDead() || !target.getWorld().equals(world)) continue;
+                ghast.setTarget(target);
+                double height = ghast.getLocation().getY() - target.getLocation().getY();
+                if (height < 15.0 && ghast.getLocation().getY() < world.getMaxHeight() - 8) {
+                    Vector velocity = ghast.getVelocity();
+                    velocity.setY(Math.max(0.6, velocity.getY()));
+                    ghast.setVelocity(velocity);
+                }
+            }
+        }
+        for (UUID id : new HashSet<>(belovedBars.keySet())) {
+            if (!found.contains(id)) belovedBars.remove(id).removeAll();
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onBelovedFireballLaunch(ProjectileLaunchEvent event) {
+        if (!(event.getEntity() instanceof Fireball fireball)
+                || !(fireball.getShooter() instanceof Ghast ghast)
+                || !ghast.getPersistentDataContainer().has(lucifersBelovedKey, PersistentDataType.STRING)) return;
+        boolean special = ThreadLocalRandom.current().nextInt(100) < 35;
+        boolean large = ThreadLocalRandom.current().nextBoolean();
+        fireball.getPersistentDataContainer().set(belovedFireballKey, PersistentDataType.INTEGER, special ? 16 : 8);
+        if (large) fireball.setYield(fireball.getYield() * 2.0f);
+    if (special || large) ghast.getWorld().playSound(ghast.getLocation(), "entity.ghast.scream", 2.0f, 1.0f);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBelovedFireballDamage(EntityDamageByEntityEvent event) {
+        if (!(event.getEntity() instanceof Player player) || !(event.getDamager() instanceof Fireball fireball)) return;
+        Integer damage = fireball.getPersistentDataContainer().get(belovedFireballKey, PersistentDataType.INTEGER);
+        if (damage == null) return;
+        event.setCancelled(true);
+        if (event.getCause() == EntityDamageEvent.DamageCause.PROJECTILE) return;
+        player.setHealth(Math.max(0.0, player.getHealth() - damage));
     }
 
     private void openDupingMarket(Player player) {
@@ -3982,6 +4261,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         }
 
         playerData.set(playerPath(playerId) + ".death-banned", false);
+        playerData.set(playerPath(playerId) + ".ever-death-banned", true);
         savePlayerData();
         String playerName = target.getName() == null ? args[0] : target.getName();
         Bukkit.getBanList(BanList.Type.NAME).pardon(playerName);
@@ -4122,6 +4402,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     }
 
     private void registerCustomItemFactories() {
+        registerCustomItem("Soul Summoner", this::createSoulSummoner, "soulsummoner");
         registerCustomItem("Demonic Initiator", this::createDemonicInitiator);
         registerCustomItem("Death's Head", this::createDeathsHead, "deathshead");
         registerCustomItem("Stealer Shard", this::createStealerShard, "stealershard");
@@ -4339,6 +4620,248 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
                 .map(XMaterial::parseMaterial)
                 .orElseThrow(() -> new IllegalStateException("Stick is unavailable")));
         Bukkit.addRecipe(recipe);
+    }
+
+    private void registerSoulSummonerRecipe() {
+        Bukkit.removeRecipe(soulSummonerRecipeKey);
+        ShapedRecipe recipe = new ShapedRecipe(soulSummonerRecipeKey, createSoulSummoner());
+        recipe.shape("THC", "FSF", "PPP");
+        recipe.setIngredient('T', new RecipeChoice.MaterialChoice(createEvolvedTotem().getType()));
+        recipe.setIngredient('H', new RecipeChoice.MaterialChoice(createHeartRemover().getType()));
+        recipe.setIngredient('C', new RecipeChoice.MaterialChoice(createCompactedStealerShard().getType()));
+        recipe.setIngredient('F', new RecipeChoice.MaterialChoice(createSoulFragment().getType()));
+        recipe.setIngredient('S', new RecipeChoice.MaterialChoice(createSoulStealer().getType()));
+        recipe.setIngredient('P', new RecipeChoice.MaterialChoice(createEmpoweredInstantHealthPotion().getType()));
+        Bukkit.addRecipe(recipe);
+    }
+
+    private boolean isSoulSummonerRecipeInput(ItemStack[] matrix) {
+        return matrix.length == 9 && isEvolvedTotem(matrix[0]) && isHeartRemover(matrix[1])
+                && isCompactedStealerShard(matrix[2]) && isSoulFragment(matrix[3])
+                && isSoulStealer(matrix[4]) && isSoulFragment(matrix[5])
+                && isEmpoweredInstantHealthPotion(matrix[6]) && isEmpoweredInstantHealthPotion(matrix[7])
+                && isEmpoweredInstantHealthPotion(matrix[8]);
+    }
+
+    private ItemStack createSoulSummoner() {
+        ItemStack item = XMaterial.matchXMaterial("BEACON").map(XMaterial::parseItem)
+                .orElseThrow(() -> new IllegalStateException("Beacon is unavailable"));
+        ItemMeta meta = item.getItemMeta();
+        meta.setDisplayName(ChatColor.LIGHT_PURPLE + "Soul Summoner");
+        meta.getPersistentDataContainer().set(soulSummonerKey, PersistentDataType.BYTE, (byte) 1);
+        XEnchantment.matchXEnchantment("UNBREAKING")
+                .ifPresent(enchantment -> meta.addEnchant(enchantment.getEnchant(), 1, true));
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    private boolean isSoulSummoner(ItemStack item) {
+        return item != null && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(soulSummonerKey, PersistentDataType.BYTE);
+    }
+
+    private boolean isCompactedStealerShard(ItemStack item) {
+        return item != null && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(compactedStealerShardKey, PersistentDataType.BYTE);
+    }
+
+    private int findInventoryItem(Player player, boolean chestplate) {
+        PlayerInventory inventory = player.getInventory();
+        for (int i = 0; i < inventory.getSize(); i++) {
+            ItemStack item = inventory.getItem(i);
+            if (chestplate ? isDragonChestplate(item) : isSoulSummoner(item)) return i;
+        }
+        return -1;
+    }
+
+    private void openRevivalMenu(Player player, String filter, int page) {
+        List<UUID> players = new ArrayList<>();
+        ConfigurationSection section = playerData.getConfigurationSection("players");
+        if (section != null) {
+            for (String key : section.getKeys(false)) {
+                try {
+                    UUID id = UUID.fromString(key);
+                    if (!isDeathBanned(id) && !playerData.getBoolean(playerPath(id) + ".ever-death-banned")) continue;
+                    String name = Bukkit.getOfflinePlayer(id).getName();
+                    if (name != null && name.toLowerCase(Locale.ROOT).contains(filter.toLowerCase(Locale.ROOT))) {
+                        players.add(id);
+                    }
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+        }
+        players.sort((a, b) -> Bukkit.getOfflinePlayer(a).getName().compareToIgnoreCase(Bukkit.getOfflinePlayer(b).getName()));
+        RevivalMenu menu = new RevivalMenu(players, page, filter);
+        menu.inventory = Bukkit.createInventory(menu, 54, ChatColor.DARK_PURPLE + "Revive a player");
+        for (int i = 0; i < 45 && page * 45 + i < players.size(); i++) {
+            UUID id = players.get(page * 45 + i);
+            ItemStack icon = XMaterial.matchXMaterial("PLAYER_HEAD").map(XMaterial::parseItem)
+                    .orElseThrow(() -> new IllegalStateException("Player head is unavailable"));
+            ItemMeta meta = icon.getItemMeta();
+            meta.setDisplayName(ChatColor.YELLOW + Bukkit.getOfflinePlayer(id).getName());
+            meta.setLore(List.of(isDeathBanned(id) ? ChatColor.RED + "Death-banned" : ChatColor.GRAY + "Already revived"));
+            icon.setItemMeta(meta);
+            menu.inventory.setItem(i, icon);
+        }
+        if (page > 0) menu.inventory.setItem(45, createSoulTableButton("ARROW", "Previous page"));
+        menu.inventory.setItem(49, createSoulTableButton("COMPASS", "Search players"));
+        if ((page + 1) * 45 < players.size()) menu.inventory.setItem(53, createSoulTableButton("ARROW", "Next page"));
+        player.openInventory(menu.inventory);
+    }
+
+    private void handleRevivalChat(UUID playerId, RevivalSelection selection, String message) {
+        if (revivalSelections.get(playerId) != selection) return;
+        Player player = Bukkit.getPlayer(playerId);
+        if (player == null) {
+            revivalSelections.remove(playerId);
+            return;
+        }
+        if (message.equalsIgnoreCase("cancel")) {
+            revivalSelections.remove(playerId);
+            player.sendMessage(ChatColor.YELLOW + "Revival cancelled.");
+            return;
+        }
+        if (selection.searching) {
+            selection.searching = false;
+            openRevivalMenu(player, message, 0);
+            return;
+        }
+        if (!message.equalsIgnoreCase("confirm")) {
+            player.sendMessage(ChatColor.YELLOW + "Type confirm or cancel in chat.");
+            return;
+        }
+        UUID target = selection.target;
+        int summoner = findInventoryItem(player, false);
+        int chestplate = findInventoryItem(player, true);
+        Location location = selection.location;
+        if (target == null || !isDeathBanned(target)) {
+            player.sendMessage(ChatColor.RED + "That player is not currently death-banned.");
+        } else if (getHearts(playerId) + 5 > MAX_HEARTS) {
+            player.sendMessage(ChatColor.RED + "You cannot sacrifice five lives without being death-banned.");
+        } else if (summoner < 0 || chestplate < 0) {
+            player.sendMessage(ChatColor.RED + "You need the Soul Summoner and the Ender Dragon's chestplate.");
+        } else if (!location.getBlock().getType().isAir()) {
+            player.sendMessage(ChatColor.RED + "The ritual location is no longer empty.");
+        } else if (isRevivalPending(target)) {
+            player.sendMessage(ChatColor.RED + "That player is already being revived.");
+        } else {
+            ItemStack item = player.getInventory().getItem(summoner);
+            if (item.getAmount() > 1) item.setAmount(item.getAmount() - 1);
+            else player.getInventory().setItem(summoner, null);
+            player.getInventory().setItem(chestplate, null);
+            playerData.set(playerPath(playerId) + ".hearts", getHearts(playerId) + 5);
+            applyMaxHealth(player, false);
+            location.getBlock().setType(XMaterial.matchXMaterial("BEACON").map(XMaterial::parseMaterial)
+                    .orElseThrow(() -> new IllegalStateException("Beacon is unavailable")));
+            String path = "revival-rituals." + target;
+            playerData.set(path + ".world", location.getWorld().getName());
+            playerData.set(path + ".x", location.getBlockX());
+            playerData.set(path + ".y", location.getBlockY());
+            playerData.set(path + ".z", location.getBlockZ());
+            playerData.set(path + ".end", System.currentTimeMillis() + 300000L);
+            playerData.set(path + ".next-leak", System.currentTimeMillis() + 60000L);
+            savePlayerData();
+            Bukkit.broadcastMessage(ChatColor.YELLOW + Bukkit.getOfflinePlayer(target).getName() + " is being revived!");
+            tickRevivalRituals();
+        }
+        revivalSelections.remove(playerId);
+    }
+
+    private boolean isRevivalPending(UUID target) {
+        return playerData.isConfigurationSection("revival-rituals." + target);
+    }
+
+    private void cancelRevivalRitual(String path) {
+        String targetName = "Unknown";
+        try {
+            String name = Bukkit.getOfflinePlayer(UUID.fromString(path.substring(path.lastIndexOf('.') + 1))).getName();
+            if (name != null) targetName = name;
+        } catch (IllegalArgumentException ignored) {
+        }
+        Bukkit.broadcastMessage(ChatColor.RED + "The  Revival Ritual For " + targetName + " Has Been Disrupted!");
+        com.cryptomorin.xseries.XSound.matchXSound("ENTITY_ENDER_DRAGON_DEATH")
+                .ifPresent(sound -> Bukkit.getOnlinePlayers().forEach(sound::play));
+        String standId = playerData.getString(path + ".stand");
+        if (standId != null) {
+            try {
+                org.bukkit.entity.Entity stand = Bukkit.getEntity(UUID.fromString(standId));
+                if (stand != null) stand.remove();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        playerData.set(path, null);
+        savePlayerData();
+    }
+
+    private void tickRevivalRituals() {
+        ConfigurationSection rituals = playerData.getConfigurationSection("revival-rituals");
+        if (rituals == null) return;
+        long now = System.currentTimeMillis();
+        for (String id : new HashSet<>(rituals.getKeys(false))) {
+            String path = "revival-rituals." + id;
+            World world = Bukkit.getWorld(playerData.getString(path + ".world", ""));
+            if (world == null) continue;
+            int x = playerData.getInt(path + ".x"), y = playerData.getInt(path + ".y"), z = playerData.getInt(path + ".z");
+            Location location = new Location(world, x, y, z);
+            world.getChunkAt(location).load();
+            if (!"BEACON".equals(location.getBlock().getType().name())) {
+                cancelRevivalRitual(path);
+                continue;
+            }
+            UUID target;
+            try {
+                target = UUID.fromString(id);
+            } catch (IllegalArgumentException ignored) {
+                continue;
+            }
+            ArmorStand stand = null;
+            String standId = playerData.getString(path + ".stand");
+            if (standId != null) {
+                try {
+                    if (Bukkit.getEntity(UUID.fromString(standId)) instanceof ArmorStand found) stand = found;
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+            long remaining = Math.max(0L, (playerData.getLong(path + ".end") - now + 999L) / 1000L);
+            if (now >= playerData.getLong(path + ".next-leak")) {
+                Bukkit.broadcastMessage(ChatColor.YELLOW + "Soul Summoner: " + world.getName() + " " + x + ", " + y + ", " + z);
+                playerData.set(path + ".next-leak", now + 60000L);
+                savePlayerData();
+            }
+            if (remaining == 0) {
+                if (stand != null) stand.remove();
+                if ("BEACON".equals(location.getBlock().getType().name())) {
+                    location.getBlock().setType(XMaterial.matchXMaterial("AIR").map(XMaterial::parseMaterial).orElseThrow());
+                }
+                OfflinePlayer revived = Bukkit.getOfflinePlayer(target);
+                playerData.set(playerPath(target) + ".death-banned", false);
+                playerData.set(playerPath(target) + ".ever-death-banned", true);
+                playerData.set(playerPath(target) + ".hearts", 5);
+                playerData.set(path, null);
+                savePlayerData();
+                if (revived.getName() != null) Bukkit.getBanList(BanList.Type.NAME).pardon(revived.getName());
+                if (revived.isOnline() && revived.getPlayer() != null) applyMaxHealth(revived.getPlayer(), true);
+                Bukkit.broadcastMessage(ChatColor.GREEN + (revived.getName() == null ? id : revived.getName()) + " has been revived!");
+                continue;
+            }
+            XParticle.of("END_ROD").ifPresent(particle -> {
+                for (int beamY = y + 1; beamY < world.getMaxHeight(); beamY++) {
+                    if (!world.getBlockAt(x, beamY, z).isPassable()) break;
+                    world.spawnParticle(particle.get(), x + 0.5, beamY + 0.5, z + 0.5, 1, 0, 0, 0, 0);
+                }
+            });
+            if (stand == null) {
+                stand = world.spawn(location.clone().add(0.5, 1.0, 0.5), ArmorStand.class);
+                stand.setVisible(false);
+                stand.setGravity(false);
+                stand.setMarker(true);
+                stand.setInvulnerable(true);
+                stand.setCustomNameVisible(true);
+                playerData.set(path + ".stand", stand.getUniqueId().toString());
+                savePlayerData();
+            }
+            stand.setCustomName(ChatColor.YELLOW + String.format(Locale.ROOT, "%d:%02d", remaining / 60, remaining % 60));
+        }
     }
 
     private boolean isHeartRemoverRecipe(Recipe recipe) {

@@ -36,7 +36,18 @@ commands:
     description: Summons the Creeper's Right Hand Man at your location.
     usage: /creeperrighthand
     permission: lastlife.creepercaptain
+  empoweredwither:
+    description: Summons the Empowered Wither at your location.
+    usage: /empoweredwither
+    permission: lastlife.summonwither
+  witherguardian:
+    description: Summons the Empowered Wither's Guardian at your location.
+    usage: /witherguardian
+    permission: lastlife.summonwither
 permissions:
+  lastlife.summonwither:
+    description: Allows summoning the Empowered Wither and its Guardian.
+    default: op
   lastlife.creepercaptain:
     description: Allows summoning the Creeper Captain.
     default: op
