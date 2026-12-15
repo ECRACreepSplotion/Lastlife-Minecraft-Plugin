@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.io.InputStream;
@@ -218,6 +219,9 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     private final Map<EnderDragon, Pursuit> marketPursuits = new HashMap<>();
     private final Set<UUID> marketPursuitKills = new HashSet<>();
     private final Map<UUID, RevivalSelection> revivalSelections = new ConcurrentHashMap<>();
+    private final Set<UUID> pendingPortalRadar = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, String> pendingRadarItems = new HashMap<>();
+    private final Map<UUID, Long> radarDiscoveryChecks = new HashMap<>();
 
     private static final class RevivalSelection {
         private final Location location;
@@ -383,6 +387,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         registerSoulTableRecipe();
         registerSoulStealerRecipe();
         registerSoulSummonerRecipe();
+        registerStrongholdTriangulationRecipe();
         Bukkit.getPluginManager().registerEvents(this, this);
         getCommand("heartunban").setExecutor(this);
         getCommand("sethearts").setExecutor(this);
@@ -425,6 +430,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
                     refreshOceanManAdvancement(player);
                     refreshIHateYouAdvancement(player);
                     refreshMemoriesOrWarningsAdvancement(player);
+                    checkRadarDiscovery(player);
                 }), 0L, 20L);
     }
 
@@ -489,6 +495,12 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     @EventHandler
     public void onMarketPurchaseChat(AsyncPlayerChatEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        if (pendingPortalRadar.contains(playerId)) {
+            event.setCancelled(true);
+            String message = event.getMessage().trim();
+            Bukkit.getScheduler().runTask(this, () -> handlePortalRadarChat(playerId, message));
+            return;
+        }
         RevivalSelection selection = revivalSelections.get(playerId);
         if (selection != null && (selection.searching || selection.target != null)) {
             event.setCancelled(true);
@@ -1507,7 +1519,9 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
 
     @EventHandler
     public void onSoulTablePlace(BlockPlaceEvent event) {
-        if (!isSoulTable(event.getItemInHand())) {
+        boolean creator = isSoulCreator(event.getItemInHand());
+        boolean triangulator = isEndPortalTriangulator(event.getItemInHand());
+        if (!isSoulTable(event.getItemInHand()) && !creator && !triangulator) {
             return;
         }
 
@@ -1516,6 +1530,16 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         if (!soulTables.contains(locationKey)) {
             soulTables.add(locationKey);
             playerData.set("soul-tables", soulTables);
+            if (creator) {
+                List<String> creators = playerData.getStringList("soul-creators");
+                if (!creators.contains(locationKey)) creators.add(locationKey);
+                playerData.set("soul-creators", creators);
+            }
+            if (triangulator) {
+                List<String> triangulators = playerData.getStringList("end-portal-triangulators");
+                if (!triangulators.contains(locationKey)) triangulators.add(locationKey);
+                playerData.set("end-portal-triangulators", triangulators);
+            }
             savePlayerData();
         }
     }
@@ -1568,11 +1592,18 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
             return;
         }
 
+        List<String> creators = playerData.getStringList("soul-creators");
+        boolean creator = creators.remove(soulTableLocationKey(event.getBlock()));
+        List<String> triangulators = playerData.getStringList("end-portal-triangulators");
+        boolean triangulator = triangulators.remove(soulTableLocationKey(event.getBlock()));
+        playerData.set("end-portal-triangulators", triangulators);
+        playerData.set("soul-creators", creators);
         playerData.set("soul-tables", soulTables);
         savePlayerData();
         event.setDropItems(false);
         if (event.getPlayer().getGameMode() != org.bukkit.GameMode.CREATIVE) {
-            Map<Integer, ItemStack> overflow = event.getPlayer().getInventory().addItem(createSoulTable());
+            Map<Integer, ItemStack> overflow = event.getPlayer().getInventory().addItem(
+                    triangulator ? createEndPortalTriangulator() : creator ? createSoulCreator() : createSoulTable());
             overflow.values().forEach(item -> event.getBlock().getWorld()
                     .dropItemNaturally(event.getBlock().getLocation(), item));
         }
@@ -2167,10 +2198,16 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
             }
             if (event.getRawSlot() == 49) {
                 holder.transitioning = true;
-                openSoulTable(player, holder.grid, 1 - holder.page);
+                openSoulTable(player, holder.grid, 1 - holder.page, holder.creator);
             } else if (event.getRawSlot() == 53) {
                 int deathsHeadRecipe = findDeathsHeadRecipe(holder.grid);
-                if (deathsHeadRecipe >= 0) {
+                int creatorRecipe = findSoulCreatorRecipe(holder.grid);
+                int triangulatorRecipe = holder.creator ? findEndPortalTriangulatorRecipe(holder.grid) : -1;
+                if (triangulatorRecipe >= 0) {
+                    craftEndPortalTriangulator(player, holder, triangulatorRecipe);
+                } else if (creatorRecipe >= 0) {
+                    craftSoulCreator(player, holder, creatorRecipe);
+                } else if (deathsHeadRecipe >= 0) {
                     craftDeathsHead(player, holder, deathsHeadRecipe);
                 } else if (isCompactedStealerShardRecipe(holder.grid)) {
                     craftCompactedStealerShard(player, holder);
@@ -2244,6 +2281,67 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
                     .dropItemNaturally(player.getLocation(), overflowItem));
             holder.grid[slot] = null;
         }
+    }
+
+    @EventHandler
+    public void onPrepareStrongholdTriangulation(PrepareItemCraftEvent event) {
+        if (!(event.getRecipe() instanceof Keyed keyed)
+                || !isTriangulatorRecipe(keyed.getKey())) {
+            return;
+        }
+        Location location = event.getInventory().getLocation();
+        if (location == null || !playerData.getStringList("end-portal-triangulators")
+                .contains(soulTableLocationKey(location.getBlock()))) {
+            event.getInventory().setResult(null);
+        } else if (keyed.getKey().getKey().equals("global_end_portal_drop_radar")
+                && !isGlobalRadarRecipeInput(event.getInventory().getMatrix())) {
+            event.getInventory().setResult(null);
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onCraftStrongholdTriangulation(CraftItemEvent event) {
+        if (!(event.getRecipe() instanceof Keyed keyed)
+                || !isTriangulatorRecipe(keyed.getKey())) {
+            return;
+        }
+        Location table = event.getInventory().getLocation();
+        if (!(event.getWhoClicked() instanceof Player player) || table == null
+                || !playerData.getStringList("end-portal-triangulators")
+                .contains(soulTableLocationKey(table.getBlock()))) {
+            event.setCancelled(true);
+            return;
+        }
+        if (keyed.getKey().getKey().equals("global_end_portal_drop_radar")
+                && !isGlobalRadarRecipeInput(event.getInventory().getMatrix())) {
+            event.setCancelled(true);
+            return;
+        }
+        if (!keyed.getKey().equals(new NamespacedKey(this, "stronghold_triangulation"))) {
+            return;
+        }
+        event.setCancelled(true);
+        if (player.getWorld().getEnvironment() != World.Environment.NORMAL) {
+            player.sendMessage(ChatColor.RED + "The triangulator must be used in the Overworld.");
+            return;
+        }
+        org.bukkit.util.StructureSearchResult result = player.getWorld().locateNearestStructure(
+                player.getLocation(), org.bukkit.generator.structure.Structure.STRONGHOLD, 2048, false);
+        if (result == null) {
+            player.sendMessage(ChatColor.RED + "No stronghold could be located.");
+            return;
+        }
+        ItemStack[] matrix = event.getInventory().getMatrix();
+        for (int i = 0; i < matrix.length; i++) {
+            if (matrix[i] != null) {
+                if (matrix[i].getAmount() == 1) matrix[i] = null;
+                else matrix[i].setAmount(matrix[i].getAmount() - 1);
+            }
+        }
+        event.getInventory().setMatrix(matrix);
+        Location found = result.getLocation();
+        player.sendMessage(ChatColor.LIGHT_PURPLE + "Nearest stronghold: X " + found.getBlockX()
+                + ", Z " + found.getBlockZ());
     }
 
     @EventHandler
@@ -2330,6 +2428,36 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     public void onPlayerInteract(PlayerInteractEvent event) {
         refreshMaxHealthNextTick(event.getPlayer());
         if ((event.getAction() == Action.RIGHT_CLICK_AIR || event.getAction() == Action.RIGHT_CLICK_BLOCK)
+                && portalItemType(event.getItem()) != null) {
+            event.setCancelled(true);
+            Player player = event.getPlayer();
+            if (player.getWorld().getEnvironment() != World.Environment.NORMAL) {
+                player.sendMessage(ChatColor.RED + "Use this item in the Overworld.");
+                return;
+            }
+            String type = portalItemType(event.getItem());
+            if (type.equals("end_portal_drop_radar") || type.equals("global_end_portal_drop_radar")) {
+                if (event.getItem().getAmount() != 1) {
+                    player.sendMessage(ChatColor.RED + "Separate this radar from its stack before using it.");
+                    return;
+                }
+                ItemMeta radarMeta = event.getItem().getItemMeta();
+                NamespacedKey idKey = new NamespacedKey(this, "radar_id");
+                String radarId = radarMeta.getPersistentDataContainer().get(idKey, PersistentDataType.STRING);
+                if (radarId == null) {
+                    radarId = UUID.randomUUID().toString();
+                    radarMeta.getPersistentDataContainer().set(idKey, PersistentDataType.STRING, radarId);
+                    event.getItem().setItemMeta(radarMeta);
+                }
+                pendingPortalRadar.add(player.getUniqueId());
+                pendingRadarItems.put(player.getUniqueId(), radarId);
+                player.sendMessage(ChatColor.LIGHT_PURPLE + "Enter a stronghold number (1-128), or type cancel.");
+            } else {
+                showPortalReceiver(player, type.equals("advanced_end_portal_receiver"));
+            }
+            return;
+        }
+        if ((event.getAction() == Action.RIGHT_CLICK_AIR || event.getAction() == Action.RIGHT_CLICK_BLOCK)
                 && isEmpoweredInstantHealthPotion(event.getItem())) {
             event.setCancelled(true);
             Player player = event.getPlayer();
@@ -2367,7 +2495,13 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
                 && event.getClickedBlock() != null
                 && isSoulTableLocation(event.getClickedBlock())) {
             event.setCancelled(true);
-            openSoulTable(event.getPlayer(), new ItemStack[81], 0);
+            if (playerData.getStringList("end-portal-triangulators")
+                    .contains(soulTableLocationKey(event.getClickedBlock()))) {
+                event.getPlayer().openWorkbench(event.getClickedBlock().getLocation(), true);
+                return;
+            }
+            openSoulTable(event.getPlayer(), new ItemStack[81], 0,
+                    playerData.getStringList("soul-creators").contains(soulTableLocationKey(event.getClickedBlock())));
             return;
         }
         if ((event.getAction() == Action.RIGHT_CLICK_AIR || event.getAction() == Action.RIGHT_CLICK_BLOCK)
@@ -2426,6 +2560,7 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        pendingPortalRadar.remove(playerId);
         revivalSelections.remove(playerId);
         pendingLifeSacrifices.remove(playerId);
         pendingMarketPurchases.remove(playerId);
@@ -3205,6 +3340,16 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
                     .ifPresent(entity::addPotionEffect);
             entity.setTarget(player);
         });
+    }
+
+    @EventHandler
+    public void onLucifersBelovedDeath(EntityDeathEvent event) {
+        if (!(event.getEntity() instanceof Ghast ghast)
+                || !ghast.getPersistentDataContainer().has(lucifersBelovedKey, PersistentDataType.STRING)) return;
+        int roll = ThreadLocalRandom.current().nextInt(100);
+        ItemStack tear = createLucifersTear();
+        tear.setAmount(roll < 70 ? 1 : roll < 90 ? 2 : roll < 97 ? 3 : 4);
+        event.getDrops().add(tear);
     }
 
     private void tickLucifersBeloved() {
@@ -4402,6 +4547,13 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     }
 
     private void registerCustomItemFactories() {
+        registerCustomItem("Lucifer's Tear", this::createLucifersTear, "luciferstear");
+        registerCustomItem("The Soul Creator", this::createSoulCreator, "soulcreator");
+        registerCustomItem("End Portal Triangulator", this::createEndPortalTriangulator, "endportaltriangulator");
+        registerCustomItem("End Portal Receiver", () -> createPortalItem("end_portal_receiver"), "endportalreceiver");
+        registerCustomItem("Advanced End Portal Receiver", () -> createPortalItem("advanced_end_portal_receiver"), "advancedendportalreceiver");
+        registerCustomItem("End Portal Drop Radar", () -> createPortalItem("end_portal_drop_radar"), "endportaldropradar");
+        registerCustomItem("Global End Portal Drop Radar", () -> createPortalItem("global_end_portal_drop_radar"), "globalendportaldropradar");
         registerCustomItem("Soul Summoner", this::createSoulSummoner, "soulsummoner");
         registerCustomItem("Demonic Initiator", this::createDemonicInitiator);
         registerCustomItem("Death's Head", this::createDeathsHead, "deathshead");
@@ -4562,6 +4714,93 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
                     .map(potion -> potion.buildPotionEffect(40, 3))
                     .ifPresent(effect -> player.addPotionEffect(effect, false));
         }
+    }
+
+    private void registerStrongholdTriangulationRecipe() {
+        NamespacedKey key = new NamespacedKey(this, "stronghold_triangulation");
+        Bukkit.removeRecipe(key);
+        ItemStack result = XMaterial.matchXMaterial("ENDER_EYE").map(XMaterial::parseItem)
+                .orElseThrow(() -> new IllegalStateException("Ender eye is unavailable"));
+        ItemMeta meta = result.getItemMeta();
+        meta.setDisplayName(ChatColor.LIGHT_PURPLE + "Locate nearest stronghold");
+        result.setItemMeta(meta);
+        ShapedRecipe recipe = new ShapedRecipe(key, result);
+        recipe.shape("CRC", "LEL", "CRC");
+        recipe.setIngredient('C', XMaterial.matchXMaterial("COMPASS").map(XMaterial::parseMaterial).orElseThrow());
+        recipe.setIngredient('R', XMaterial.matchXMaterial("RECOVERY_COMPASS").map(XMaterial::parseMaterial).orElseThrow());
+        recipe.setIngredient('L', XMaterial.matchXMaterial("LODESTONE").map(XMaterial::parseMaterial).orElseThrow());
+        recipe.setIngredient('E', XMaterial.matchXMaterial("ENDER_EYE").map(XMaterial::parseMaterial).orElseThrow());
+        Bukkit.addRecipe(recipe);
+
+        NamespacedKey receiverKey = new NamespacedKey(this, "end_portal_receiver");
+        Bukkit.removeRecipe(receiverKey);
+        ShapedRecipe receiver = new ShapedRecipe(receiverKey, createPortalItem("end_portal_receiver"));
+        receiver.shape("LEL", "TDT", "LEL");
+        receiver.setIngredient('L', XMaterial.matchXMaterial("LODESTONE").map(XMaterial::parseMaterial).orElseThrow());
+        receiver.setIngredient('E', XMaterial.matchXMaterial("ENDER_EYE").map(XMaterial::parseMaterial).orElseThrow());
+        receiver.setIngredient('T', new RecipeChoice.ExactChoice(createLucifersTear()));
+        receiver.setIngredient('D', new RecipeChoice.ExactChoice(createDemonicInitiator()));
+        Bukkit.addRecipe(receiver);
+
+        NamespacedKey advancedKey = new NamespacedKey(this, "advanced_end_portal_receiver");
+        Bukkit.removeRecipe(advancedKey);
+        ShapedRecipe advanced = new ShapedRecipe(advancedKey, createPortalItem("advanced_end_portal_receiver"));
+        advanced.shape("OCO", "FRF", "OCO");
+        advanced.setIngredient('O', XMaterial.matchXMaterial("OBSIDIAN").map(XMaterial::parseMaterial).orElseThrow());
+        advanced.setIngredient('C', XMaterial.matchXMaterial("CRYING_OBSIDIAN").map(XMaterial::parseMaterial).orElseThrow());
+        advanced.setIngredient('F', XMaterial.matchXMaterial("FLINT_AND_STEEL").map(XMaterial::parseMaterial).orElseThrow());
+        advanced.setIngredient('R', new RecipeChoice.ExactChoice(createPortalItem("end_portal_receiver")));
+        Bukkit.addRecipe(advanced);
+
+        NamespacedKey radarKey = new NamespacedKey(this, "end_portal_drop_radar");
+        Bukkit.removeRecipe(radarKey);
+        ShapedRecipe radar = new ShapedRecipe(radarKey, createPortalItem("end_portal_drop_radar"));
+        radar.shape("LCF", "RAR", "LCF");
+        radar.setIngredient('L', XMaterial.matchXMaterial("LODESTONE").map(XMaterial::parseMaterial).orElseThrow());
+        radar.setIngredient('C', XMaterial.matchXMaterial("CRYING_OBSIDIAN").map(XMaterial::parseMaterial).orElseThrow());
+        radar.setIngredient('F', XMaterial.matchXMaterial("FLINT_AND_STEEL").map(XMaterial::parseMaterial).orElseThrow());
+        radar.setIngredient('R', new RecipeChoice.ExactChoice(createPortalItem("end_portal_receiver")));
+        radar.setIngredient('A', new RecipeChoice.ExactChoice(createPortalItem("advanced_end_portal_receiver")));
+        Bukkit.addRecipe(radar);
+
+        NamespacedKey globalKey = new NamespacedKey(this, "global_end_portal_drop_radar");
+        Bukkit.removeRecipe(globalKey);
+        ShapedRecipe global = new ShapedRecipe(globalKey, createPortalItem("global_end_portal_drop_radar"));
+        global.shape("TR", "SR");
+        global.setIngredient('T', new RecipeChoice.MaterialChoice(createLucifersTear().getType()));
+        global.setIngredient('R', new RecipeChoice.MaterialChoice(createPortalItem("end_portal_drop_radar").getType()));
+        global.setIngredient('S', new RecipeChoice.MaterialChoice(createSoulSummoner().getType()));
+        Bukkit.addRecipe(global);
+    }
+
+    private boolean isTriangulatorRecipe(NamespacedKey key) {
+        return key.getNamespace().equals(getName().toLowerCase(Locale.ROOT))
+                && List.of("stronghold_triangulation", "end_portal_receiver",
+                        "advanced_end_portal_receiver", "end_portal_drop_radar",
+                        "global_end_portal_drop_radar").contains(key.getKey());
+    }
+
+    private boolean isGlobalRadarRecipeInput(ItemStack[] matrix) {
+        for (int row = 0; row < 2; row++) {
+            for (int column = 0; column < 2; column++) {
+                int top = row * 3 + column;
+                boolean matches = true;
+                for (int i = 0; i < 9; i++) {
+                    ItemStack item = matrix[i];
+                    if (i == top) {
+                        matches &= item != null && item.isSimilar(createLucifersTear());
+                    } else if (i == top + 3) {
+                        matches &= isSoulSummoner(item);
+                    } else if (i == top + 1 || i == top + 4) {
+                        matches &= "end_portal_drop_radar".equals(portalItemType(item));
+                    } else {
+                        matches &= isEmpty(item);
+                    }
+                }
+                if (matches) return true;
+            }
+        }
+        return false;
     }
 
     private void registerDemonicInitiatorRecipe() {
@@ -4884,10 +5123,11 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         return true;
     }
 
-    private void openSoulTable(Player player, ItemStack[] grid, int page) {
-        SoulTableHolder holder = new SoulTableHolder(grid, page);
+    private void openSoulTable(Player player, ItemStack[] grid, int page, boolean creator) {
+        SoulTableHolder holder = new SoulTableHolder(grid, page, creator);
         holder.inventory = Bukkit.createInventory(holder, 54,
-                ChatColor.BLUE + "Soul Table - Page " + (page + 1) + "/2");
+                (creator ? ChatColor.GOLD + "The Soul Creator" : ChatColor.BLUE + "Soul Table")
+                        + " - Page " + (page + 1) + "/2");
         renderSoulTable(holder);
         player.openInventory(holder.inventory);
     }
@@ -4904,7 +5144,11 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
 
         holder.inventory.setItem(49, createSoulTableButton("ARROW",
                 holder.page == 0 ? ChatColor.AQUA + "View rows 6-9" : ChatColor.AQUA + "View rows 1-5"));
-        if (isSoulMaceRecipe(holder.grid)) {
+        if (holder.creator && findEndPortalTriangulatorRecipe(holder.grid) >= 0) {
+            holder.inventory.setItem(53, createEndPortalTriangulator());
+        } else if (findSoulCreatorRecipe(holder.grid) >= 0) {
+            holder.inventory.setItem(53, createSoulCreator());
+        } else if (isSoulMaceRecipe(holder.grid)) {
             holder.inventory.setItem(53, createSoulMace());
         } else if (findDeathsHeadRecipe(holder.grid) >= 0) {
             holder.inventory.setItem(53, createDeathsHead());
@@ -5035,6 +5279,88 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         overflow.values().forEach(item -> player.getWorld()
                 .dropItemNaturally(player.getLocation(), item));
         renderSoulTable(holder);
+    }
+
+    private void craftSoulCreator(Player player, SoulTableHolder holder, int start) {
+        for (int row = 0; row < 5; row++) {
+            for (int column = 0; column < 5; column++) {
+                int slot = start + row * 9 + column;
+                ItemStack ingredient = holder.grid[slot];
+                ingredient.setAmount(ingredient.getAmount() - 1);
+                if (ingredient.getAmount() <= 0) holder.grid[slot] = null;
+            }
+        }
+        Map<Integer, ItemStack> overflow = player.getInventory().addItem(createSoulCreator());
+        overflow.values().forEach(item -> player.getWorld().dropItemNaturally(player.getLocation(), item));
+        renderSoulTable(holder);
+    }
+
+    private int findEndPortalTriangulatorRecipe(ItemStack[] grid) {
+        for (int top = 0; top <= 6; top++) {
+            for (int left = 0; left <= 6; left++) {
+                boolean matches = true;
+                for (int row = 0; row < 3 && matches; row++) {
+                    for (int col = 0; col < 3; col++) {
+                        ItemStack item = grid[(top + row) * 9 + left + col];
+                        boolean valid;
+                        if (col != 1) {
+                            valid = item != null && item.hasItemMeta() && item.getItemMeta()
+                                    .getPersistentDataContainer().has(new NamespacedKey(this, "lucifers_tear"), PersistentDataType.BYTE);
+                        } else if (row == 1) {
+                            valid = item != null && item.hasItemMeta() && item.getItemMeta()
+                                    .getPersistentDataContainer().has(dragonChestplateKey, PersistentDataType.BYTE);
+                        } else {
+                            valid = isDemonicInitiator(item);
+                        }
+                        if (!valid) {
+                            matches = false;
+                            break;
+                        }
+                    }
+                }
+                if (matches) return top * 9 + left;
+            }
+        }
+        return -1;
+    }
+
+    private void craftEndPortalTriangulator(Player player, SoulTableHolder holder, int start) {
+        for (int row = 0; row < 3; row++) {
+            for (int col = 0; col < 3; col++) {
+                int slot = start + row * 9 + col;
+                ItemStack ingredient = holder.grid[slot];
+                ingredient.setAmount(ingredient.getAmount() - 1);
+                if (ingredient.getAmount() <= 0) holder.grid[slot] = null;
+            }
+        }
+        Map<Integer, ItemStack> overflow = player.getInventory().addItem(createEndPortalTriangulator());
+        overflow.values().forEach(item -> player.getWorld().dropItemNaturally(player.getLocation(), item));
+        renderSoulTable(holder);
+    }
+
+    private int findSoulCreatorRecipe(ItemStack[] grid) {
+        if (grid.length != 81) return -1;
+        for (int top = 0; top <= 4; top++) {
+            for (int left = 0; left <= 4; left++) {
+                boolean matches = true;
+                for (int row = 0; row < 5 && matches; row++) {
+                    for (int col = 0; col < 5; col++) {
+                        ItemStack item = grid[(top + row) * 9 + left + col];
+                        boolean valid = switch (row) {
+                            case 0 -> isSoulFragment(item);
+                            case 1 -> col == 2 ? isCompactedStealerShard(item) : isStealerShard(item);
+                            case 2 -> col == 2 ? isSoulStealer(item) : isCompactedStealerShard(item);
+                            case 3 -> col == 2 ? isSoulMace(item) : isHeartRemover(item);
+                            default -> col == 2 ? isDeathsHead(item)
+                                    : (col == 0 || col == 4 ? isSoulSummoner(item) : isDemonicInitiator(item));
+                        };
+                        if (!valid) { matches = false; break; }
+                    }
+                }
+                if (matches) return top * 9 + left;
+            }
+        }
+        return -1;
     }
 
     private int findDeathsHeadRecipe(ItemStack[] grid) {
@@ -5355,6 +5681,270 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
         for (String criterion : progress.getRemainingCriteria()) {
             progress.awardCriteria(criterion);
         }
+    }
+
+    private ItemStack createLucifersTear() {
+        ItemStack tear = XMaterial.matchXMaterial("GHAST_TEAR").map(XMaterial::parseItem)
+                .orElseThrow(() -> new IllegalStateException("Ghast tear is unavailable"));
+        ItemMeta meta = tear.getItemMeta();
+        meta.setDisplayName(ChatColor.BLUE + "Lucifer's Tear");
+        meta.getPersistentDataContainer().set(new NamespacedKey(this, "lucifers_tear"), PersistentDataType.BYTE, (byte) 1);
+        tear.setItemMeta(meta);
+        return tear;
+    }
+
+    private ItemStack createPortalItem(String type) {
+        boolean radar = type.equals("end_portal_drop_radar") || type.equals("global_end_portal_drop_radar");
+        ItemStack item = XMaterial.matchXMaterial(radar ? "COMPASS" : "RECOVERY_COMPASS")
+                .map(XMaterial::parseItem).orElseThrow();
+        ItemMeta meta = item.getItemMeta();
+        String name = type.equals("global_end_portal_drop_radar") ? "Global End Portal Drop Radar"
+                : radar ? "End Portal Drop Radar" : type.equals("advanced_end_portal_receiver")
+                ? "Advanced End Portal Receiver" : "End Portal Receiver";
+        meta.setDisplayName(ChatColor.DARK_PURPLE + name);
+        meta.getPersistentDataContainer().set(new NamespacedKey(this, type), PersistentDataType.BYTE, (byte) 1);
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    private String portalItemType(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) return null;
+        for (String type : List.of("end_portal_receiver", "advanced_end_portal_receiver", "end_portal_drop_radar", "global_end_portal_drop_radar")) {
+            if (item.getItemMeta().getPersistentDataContainer().has(new NamespacedKey(this, type), PersistentDataType.BYTE)) {
+                return type;
+            }
+        }
+        return null;
+    }
+
+    private List<Location> approximateStrongholds(World world) {
+        List<Location> locations = new ArrayList<>();
+        Random random = new Random(world.getSeed());
+        double angle = random.nextDouble() * Math.PI * 2;
+        int ring = 0, inRing = 0, spread = 3;
+        for (int i = 0; i < 128; i++) {
+            double distance = 128 + ring * 192 + (random.nextDouble() - 0.5) * 80;
+            int x = (int) Math.round(Math.cos(angle) * distance);
+            int z = (int) Math.round(Math.sin(angle) * distance);
+            random.nextLong();
+            locations.add(new Location(world, x * 16 + 8, 0, z * 16 + 8));
+            angle += Math.PI * 2 / spread;
+            if (++inRing == spread) {
+                ring++;
+                inRing = 0;
+                spread += 2 * spread / (ring + 1);
+                spread = Math.min(spread, 127 - i);
+                angle += random.nextDouble() * Math.PI * 2;
+            }
+        }
+        locations.sort((a, b) -> Double.compare(a.getX() * a.getX() + a.getZ() * a.getZ(),
+                b.getX() * b.getX() + b.getZ() * b.getZ()));
+        return locations;
+    }
+
+    private void showPortalReceiver(Player player, boolean advanced) {
+        World world = player.getWorld();
+        List<Location> locations = approximateStrongholds(world);
+        int closest = 0;
+        double closestDistance = Double.MAX_VALUE;
+        int insideBorder = 0;
+        for (int i = 0; i < locations.size(); i++) {
+            Location location = locations.get(i);
+            if (world.getWorldBorder().isInside(location)) insideBorder++;
+            double dx = location.getX() - player.getLocation().getX();
+            double dz = location.getZ() - player.getLocation().getZ();
+            double distance = dx * dx + dz * dz;
+            if (distance < closestDistance) {
+                closestDistance = distance;
+                closest = i;
+            }
+        }
+        player.sendMessage(ChatColor.LIGHT_PURPLE + "Estimated strongholds within the world border: " + insideBorder + "/128.");
+        player.sendMessage(ChatColor.LIGHT_PURPLE + "Closest estimated stronghold: #" + (closest + 1) + ".");
+        if (advanced) sendStrongholdCoordinates(player, closest + 1, locations.get(closest));
+        else player.sendMessage(ChatColor.GRAY + "Locations and numbering are approximate; biome placement can shift them.");
+    }
+
+    private void sendStrongholdCoordinates(Player player, int number, Location location) {
+        int x = location.getBlockX(), z = location.getBlockZ();
+        player.sendMessage(ChatColor.LIGHT_PURPLE + "Estimated stronghold #" + number + " Overworld: X " + x + ", Z " + z);
+        player.sendMessage(ChatColor.RED + "Approximate Nether: X " + Math.floorDiv(x, 8) + ", Z " + Math.floorDiv(z, 8));
+        player.sendMessage(ChatColor.GRAY + "Estimates only; biome placement can shift strongholds and change their order.");
+    }
+
+    private NamespacedKey radarLocationKey(World world, int number) {
+        return new NamespacedKey(this, "radar_" + world.getUID().toString().replace("-", "") + "_" + number);
+    }
+
+    private String globalRadarPath(World world, int number) {
+        return "radar-discoveries." + world.getUID() + "." + number;
+    }
+
+    private String globalRadarDiscovererPath(World world, int number) {
+        return "radar-discoverers." + world.getUID() + "." + number;
+    }
+
+    private void checkRadarDiscovery(Player player) {
+        World world = player.getWorld();
+        ItemStack radar = player.getInventory().getItemInMainHand();
+        String type = portalItemType(radar);
+        if (!"end_portal_drop_radar".equals(type) && !"global_end_portal_drop_radar".equals(type)) {
+            radar = player.getInventory().getItemInOffHand();
+            type = portalItemType(radar);
+        }
+        if (world.getEnvironment() != World.Environment.NORMAL || radar.getAmount() != 1
+                || (!"end_portal_drop_radar".equals(type) && !"global_end_portal_drop_radar".equals(type))) return;
+        long now = System.currentTimeMillis();
+        if (now - radarDiscoveryChecks.getOrDefault(player.getUniqueId(), 0L) < 10000L) return;
+        radarDiscoveryChecks.put(player.getUniqueId(), now);
+        org.bukkit.util.StructureSearchResult result = world.locateNearestStructure(
+                player.getLocation(), org.bukkit.generator.structure.Structure.STRONGHOLD, 8, false);
+        if (result == null) return;
+        Location found = result.getLocation();
+        double dx = found.getX() - player.getLocation().getX();
+        double dz = found.getZ() - player.getLocation().getZ();
+        if (dx * dx + dz * dz > 96 * 96) return;
+
+        List<Location> estimates = approximateStrongholds(world);
+        int number = 1;
+        double best = Double.MAX_VALUE;
+        for (int i = 0; i < estimates.size(); i++) {
+            Location estimate = estimates.get(i);
+            double x = found.getX() - estimate.getX();
+            double z = found.getZ() - estimate.getZ();
+            double distance = x * x + z * z;
+            if (distance < best) {
+                best = distance;
+                number = i + 1;
+            }
+        }
+        String coordinates = found.getBlockX() + "," + found.getBlockZ();
+        String path = globalRadarPath(world, number);
+        String existing = playerData.getString(path);
+        if (existing != null && !existing.equals(coordinates)) return;
+        if ("global_end_portal_drop_radar".equals(type)) {
+            if (existing != null) return;
+            playerData.set(path, coordinates);
+            playerData.set(globalRadarDiscovererPath(world, number), player.getName());
+            savePlayerData();
+            player.sendMessage(ChatColor.LIGHT_PURPLE + "Global radar discovered a stronghold near estimated #" + number
+                    + "; its number is an approximate match.");
+            return;
+        }
+        ItemMeta meta = radar.getItemMeta();
+        NamespacedKey key = radarLocationKey(world, number);
+        if (coordinates.equals(meta.getPersistentDataContainer().get(key, PersistentDataType.STRING))) return;
+        meta.getPersistentDataContainer().set(key, PersistentDataType.STRING, coordinates);
+        radar.setItemMeta(meta);
+        if (existing == null) {
+            playerData.set(path, coordinates);
+            playerData.set(globalRadarDiscovererPath(world, number), player.getName());
+            savePlayerData();
+        }
+        player.sendMessage(ChatColor.LIGHT_PURPLE + "Radar discovered a stronghold near estimated #" + number
+                + "; its number is an approximate match.");
+    }
+
+    private ItemStack findPendingRadar(Player player, String id) {
+        if (id == null) return null;
+        NamespacedKey key = new NamespacedKey(this, "radar_id");
+        for (ItemStack item : player.getInventory().getContents()) {
+            String type = portalItemType(item);
+            if (("end_portal_drop_radar".equals(type) || "global_end_portal_drop_radar".equals(type))
+                    && id.equals(item.getItemMeta().getPersistentDataContainer().get(key, PersistentDataType.STRING))) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private void handlePortalRadarChat(UUID id, String message) {
+        if (!pendingPortalRadar.contains(id)) return;
+        Player player = Bukkit.getPlayer(id);
+        if (player == null) {
+            pendingPortalRadar.remove(id);
+            pendingRadarItems.remove(id);
+            return;
+        }
+        if (message.equalsIgnoreCase("cancel")) {
+            pendingPortalRadar.remove(id);
+            pendingRadarItems.remove(id);
+            player.sendMessage(ChatColor.YELLOW + "Radar cancelled.");
+            return;
+        }
+        int number;
+        try {
+            number = Integer.parseInt(message);
+            if (number < 1 || number > 128) throw new NumberFormatException();
+        } catch (NumberFormatException exception) {
+            player.sendMessage(ChatColor.RED + "Enter a number from 1 to 128, or type cancel.");
+            return;
+        }
+        if (player.getWorld().getEnvironment() != World.Environment.NORMAL) {
+            pendingPortalRadar.remove(id);
+            pendingRadarItems.remove(id);
+            player.sendMessage(ChatColor.RED + "Use the radar in the Overworld.");
+            return;
+        }
+        pendingPortalRadar.remove(id);
+        ItemStack radar = findPendingRadar(player, pendingRadarItems.remove(id));
+        if (radar == null) {
+            player.sendMessage(ChatColor.RED + "That radar is no longer in your inventory.");
+            return;
+        }
+        World world = player.getWorld();
+        boolean global = "global_end_portal_drop_radar".equals(portalItemType(radar));
+        String coordinates = global
+                ? playerData.getString(globalRadarPath(world, number))
+                : radar.getItemMeta().getPersistentDataContainer().get(radarLocationKey(world, number), PersistentDataType.STRING);
+        if (coordinates != null) {
+            String[] parts = coordinates.split(",");
+            try {
+                int x = Integer.parseInt(parts[0]);
+                int z = Integer.parseInt(parts[1]);
+                player.sendMessage(ChatColor.LIGHT_PURPLE + "Confirmed stronghold (estimated #" + number + ") Overworld: X " + x + ", Z " + z);
+                player.sendMessage(ChatColor.RED + "Nether: X " + Math.floorDiv(x, 8) + ", Z " + Math.floorDiv(z, 8));
+                if (global) {
+                    player.sendMessage(ChatColor.GRAY + "Confirmed by: "
+                            + playerData.getString(globalRadarDiscovererPath(world, number), "Unknown (recorded before tracking)"));
+                }
+                player.sendMessage(ChatColor.GRAY + "The stronghold location is discovered; its number is an approximate match.");
+                return;
+            } catch (NumberFormatException | IndexOutOfBoundsException ignored) {
+            }
+        }
+        player.sendMessage(ChatColor.YELLOW + "Status: Approximate (not yet confirmed). ");
+        sendStrongholdCoordinates(player, number, approximateStrongholds(world).get(number - 1));
+    }
+
+    private ItemStack createEndPortalTriangulator() {
+        ItemStack table = XMaterial.matchXMaterial("CRAFTING_TABLE").map(XMaterial::parseItem)
+                .orElseThrow(() -> new IllegalStateException("Crafting table is unavailable"));
+        ItemMeta meta = table.getItemMeta();
+        meta.setDisplayName(ChatColor.DARK_PURPLE + "End Portal Triangulator");
+        meta.getPersistentDataContainer().set(new NamespacedKey(this, "end_portal_triangulator"), PersistentDataType.BYTE, (byte) 1);
+        table.setItemMeta(meta);
+        return table;
+    }
+
+    private boolean isEndPortalTriangulator(ItemStack item) {
+        return item != null && !item.getType().isAir() && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(new NamespacedKey(this, "end_portal_triangulator"), PersistentDataType.BYTE);
+    }
+
+    private ItemStack createSoulCreator() {
+        ItemStack table = createSoulTable();
+        ItemMeta meta = table.getItemMeta();
+        meta.setDisplayName(ChatColor.GOLD + "The Soul Creator");
+        meta.getPersistentDataContainer().remove(soulTableKey);
+        meta.getPersistentDataContainer().set(new NamespacedKey(this, "soul_creator"), PersistentDataType.BYTE, (byte) 1);
+        table.setItemMeta(meta);
+        return table;
+    }
+
+    private boolean isSoulCreator(ItemStack item) {
+        return item != null && !item.getType().isAir() && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(new NamespacedKey(this, "soul_creator"), PersistentDataType.BYTE);
     }
 
     private ItemStack createSoulTable() {
@@ -6027,12 +6617,14 @@ public final class LastHeartPlugin extends JavaPlugin implements Listener, Comma
     private final class SoulTableHolder implements InventoryHolder {
         private final ItemStack[] grid;
         private final int page;
+        private final boolean creator;
         private Inventory inventory;
         private boolean transitioning;
 
-        private SoulTableHolder(ItemStack[] grid, int page) {
+        private SoulTableHolder(ItemStack[] grid, int page, boolean creator) {
             this.grid = grid;
             this.page = page;
+            this.creator = creator;
         }
 
         private int gridSlot(int inventorySlot) {
